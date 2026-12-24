@@ -50,7 +50,6 @@ pub(crate) fn create_http_attempt_span(
     request: &reqwest::Request,
     options: &RequestOptions,
     instrumentation: Option<&'static InstrumentationClientInfo>,
-    prior_attempt_count: u32,
 ) -> Span {
     let url = sanitize_url(request.url());
     let method = request.method();
@@ -72,12 +71,6 @@ pub(crate) fn create_http_attempt_span(
     let otel_name = url_template
         .map(|template| format!("{method} {template}"))
         .unwrap_or_else(|| method.to_string());
-
-    let http_request_resend_count = if prior_attempt_count > 0 {
-        Some(prior_attempt_count as i64)
-    } else {
-        None
-    };
 
     let (gcp_client_service, gcp_client_version, gcp_client_artifact, url_domain) = instrumentation
         .map_or((None, None, None, None), |info| {
@@ -110,7 +103,7 @@ pub(crate) fn create_http_attempt_span(
         { GCP_CLIENT_ARTIFACT } = gcp_client_artifact,
         { GCP_SCHEMA_URL } = SCHEMA_URL_VALUE,
         { GCP_RESOURCE_DESTINATION_ID } = resource_name,
-        { otel_trace::HTTP_REQUEST_RESEND_COUNT } = http_request_resend_count,
+        { otel_trace::HTTP_REQUEST_RESEND_COUNT } = field::Empty,
         // Fields to be recorded later
         { OTEL_STATUS_CODE } = otel_status_codes::UNSET, // Initial state
         { OTEL_STATUS_DESCRIPTION } = field::Empty,
@@ -118,6 +111,17 @@ pub(crate) fn create_http_attempt_span(
         { otel_trace::HTTP_RESPONSE_BODY_SIZE } = field::Empty,
         { otel_trace::ERROR_TYPE } = field::Empty,
     )
+}
+
+/// Only a dispatched request can be a resend. Span creation itself can
+/// consume the remaining budget.
+pub(crate) fn record_dispatch(span: &Span, prior_dispatches: u32) {
+    if prior_dispatches != 0 {
+        span.record(
+            otel_trace::HTTP_REQUEST_RESEND_COUNT,
+            i64::from(prior_dispatches),
+        );
+    }
 }
 
 /// Records additional attributes to the span based on the `Result`.
@@ -231,7 +235,8 @@ mod tests {
             .insert_extension(ResourceName(
                 "//example.com/projects/p/resources/r".to_string(),
             ));
-        let _span = create_http_attempt_span(&request, &options, Some(&TEST_INFO), 1);
+        let _span = create_http_attempt_span(&request, &options, Some(&TEST_INFO));
+        record_dispatch(&_span, 1);
 
         let want: BTreeMap<String, AttributeValue> = [
             (OTEL_NAME, "GET /test".into()),
@@ -271,7 +276,8 @@ mod tests {
             reqwest::Request::new(Method::POST, "http://localhost:8080/".parse().unwrap());
         let options = RequestOptions::default(); // No path template
         // No InstrumentationClientInfo
-        let _span = create_http_attempt_span(&request, &options, None, 0);
+        let _span = create_http_attempt_span(&request, &options, None);
+        record_dispatch(&_span, 0);
 
         let want: BTreeMap<String, AttributeValue> = [
             (OTEL_NAME, "POST".into()),
@@ -331,7 +337,8 @@ mod tests {
             .insert_extension(ResourceName(
                 "//example.com/projects/p/resources/r".to_string(),
             ));
-        let _span = create_http_attempt_span(&request, &options, Some(&TEST_INFO), 1);
+        let _span = create_http_attempt_span(&request, &options, Some(&TEST_INFO));
+        record_dispatch(&_span, 1);
 
         let captured = TestLayer::capture(&guard);
         let span = captured
@@ -371,7 +378,8 @@ mod tests {
         let guard = TestLayer::initialize();
         let request = reqwest::Request::new(Method::GET, "https://example.com/test".parse()?);
         let options = RequestOptions::default();
-        let span = create_http_attempt_span(&request, &options, None, 0);
+        let span = create_http_attempt_span(&request, &options, None);
+        record_dispatch(&span, 0);
         let _enter = span.enter();
 
         let response = http::Response::builder().status(status_code).body("")?;
@@ -410,7 +418,8 @@ mod tests {
         let request =
             reqwest::Request::new(Method::GET, "https://example.com/test".parse().unwrap());
         let options = RequestOptions::default();
-        let span = create_http_attempt_span(&request, &options, None, 0);
+        let span = create_http_attempt_span(&request, &options, None);
+        record_dispatch(&span, 0);
         let _enter = span.enter();
 
         // Simulate a timeout error as a gax::Error
@@ -459,7 +468,8 @@ mod tests {
         let request =
             reqwest::Request::new(Method::GET, "https://example.com/test".parse().unwrap());
         let options = RequestOptions::default();
-        let span = create_http_attempt_span(&request, &options, None, 0);
+        let span = create_http_attempt_span(&request, &options, None);
+        record_dispatch(&span, 0);
         let _enter = span.enter();
 
         // Simulate what to_http_error would return: a gax::Error with HTTP metadata
@@ -516,7 +526,8 @@ mod tests {
         let request =
             reqwest::Request::new(Method::GET, "https://example.com/test".parse().unwrap());
         let options = RequestOptions::default();
-        let span = create_http_attempt_span(&request, &options, None, 0);
+        let span = create_http_attempt_span(&request, &options, None);
+        record_dispatch(&span, 0);
         let _enter = span.enter();
 
         let error_info = google_cloud_rpc::model::ErrorInfo::default()
@@ -569,7 +580,8 @@ mod tests {
         let options = RequestOptions::default();
 
         // First attempt
-        let _span1 = create_http_attempt_span(&request, &options, None, 0);
+        let _span1 = create_http_attempt_span(&request, &options, None);
+        record_dispatch(&_span1, 0);
         let captured = TestLayer::capture(&guard);
         assert_eq!(captured.len(), 1, "captured spans: {:?}", captured);
         assert!(
@@ -581,7 +593,8 @@ mod tests {
         );
 
         // First retry
-        let _span2 = create_http_attempt_span(&request, &options, None, 1);
+        let _span2 = create_http_attempt_span(&request, &options, None);
+        record_dispatch(&_span2, 1);
         let captured = TestLayer::capture(&guard);
         assert_eq!(captured.len(), 1, "captured spans: {:?}", captured);
         assert_eq!(
@@ -594,7 +607,8 @@ mod tests {
         );
 
         // Second retry
-        let _span3 = create_http_attempt_span(&request, &options, None, 2);
+        let _span3 = create_http_attempt_span(&request, &options, None);
+        record_dispatch(&_span3, 2);
         let captured = TestLayer::capture(&guard);
         assert_eq!(captured.len(), 1, "captured spans: {:?}", captured);
         assert_eq!(

@@ -176,7 +176,7 @@ mod tests {
 
         let request = reqwest::Client::new().get(&url).build()?;
         let options = RequestOptions::default();
-        let span = create_http_attempt_span(&request, &options, Some(&TEST_INFO), 0);
+        let span = create_http_attempt_span(&request, &options, Some(&TEST_INFO));
 
         let recorder = RequestRecorder::new(TEST_INFO);
         recorder.on_http_request(&request);
@@ -233,7 +233,7 @@ mod tests {
 
         let request = reqwest::Client::new().get(&url).build()?;
         let options = RequestOptions::default();
-        let span = create_http_attempt_span(&request, &options, Some(&TEST_INFO), 0);
+        let span = create_http_attempt_span(&request, &options, Some(&TEST_INFO));
 
         let recorder = RequestRecorder::new(TEST_INFO);
         recorder.on_http_request(&request);
@@ -293,7 +293,8 @@ mod tests {
 
         let request = reqwest::Client::new().get(&url).build()?;
         let options = RequestOptions::default();
-        let span = create_http_attempt_span(&request, &options, Some(&TEST_INFO), 1);
+        let span = create_http_attempt_span(&request, &options, Some(&TEST_INFO));
+        crate::observability::http_tracing::record_dispatch(&span, 1);
 
         let recorder = RequestRecorder::new(TEST_INFO);
         recorder.on_http_request(&request);
@@ -354,7 +355,7 @@ mod tests {
 
         let request = reqwest::Client::new().get(&url).build()?;
         let options = RequestOptions::default();
-        let span = create_http_attempt_span(&request, &options, Some(&TEST_INFO), 0);
+        let span = create_http_attempt_span(&request, &options, Some(&TEST_INFO));
 
         let client = reqwest::Client::new();
         let pending = async move {

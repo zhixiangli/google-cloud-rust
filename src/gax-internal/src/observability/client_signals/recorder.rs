@@ -159,8 +159,14 @@ impl RequestRecorder {
     /// Call before issuing a HTTP request to capture its data.
     #[cfg(feature = "_internal-http-client")]
     pub fn on_http_request(&self, request: &reqwest::Request) {
-        let mut guard = self.inner.lock().expect("never poisoned");
-        let snapshot = TransportSnapshot {
+        self.on_http_dispatch(Self::http_snapshot(request));
+    }
+
+    // Sanitize the URL before the final deadline check, but do not publish
+    // this snapshot until reqwest has actually been called.
+    #[cfg(feature = "_internal-http-client")]
+    pub(crate) fn http_snapshot(request: &reqwest::Request) -> TransportSnapshot {
+        TransportSnapshot {
             start: Instant::now(),
             network_peer_address: None,
             rpc_system: Some(RPC_SYSTEM_HTTP),
@@ -169,8 +175,15 @@ impl RequestRecorder {
             url: Some(sanitize_url(request.url()).to_string()),
             http_response_body_size: None,
             url_scheme: Some(request.url().scheme().to_string()),
-        };
-        guard.transport_snapshot = Some(snapshot);
+        }
+    }
+
+    #[cfg(feature = "_internal-http-client")]
+    pub(crate) fn on_http_dispatch(&self, snapshot: TransportSnapshot) {
+        self.inner
+            .lock()
+            .expect("never poisoned")
+            .transport_snapshot = Some(snapshot);
     }
 
     /// Call when receiving a HTTP response to capture its data.
@@ -197,6 +210,22 @@ impl RequestRecorder {
     pub fn on_http_error(&self, _err: &Error) {
         let mut guard = self.inner.lock().expect("never poisoned");
         guard.attempt_count += 1;
+    }
+
+    /// Clears response-specific fields from a prior HTTP attempt's snapshot.
+    ///
+    /// Used when a subsequent attempt fails before dispatching an HTTP request
+    /// (for example, timing out during authentication), so T3 spans and metrics
+    /// do not report a previous attempt's HTTP status code or peer address
+    /// alongside the new error.
+    #[cfg(feature = "_internal-http-client")]
+    pub(crate) fn clear_http_response(&self) {
+        let mut guard = self.inner.lock().expect("never poisoned");
+        if let Some(s) = guard.transport_snapshot.as_mut() {
+            s.network_peer_address = None;
+            s.http_status_code = None;
+            s.http_response_body_size = None;
+        }
     }
 
     /// Call before issuing a gRPC request to capture its data.
@@ -408,7 +437,8 @@ impl ClientSnapshot {
         self.rpc_method
     }
 
-    /// Returns the HTTP status code (e.g. 404) returned in the last request.
+    /// Returns the HTTP status code of the last attempt, if it received a response.
+    /// A pre-dispatch failure clears the prior response, but not the send count.
     ///
     /// Note that this may not be populated for gRPC requests.
     ///
@@ -441,8 +471,8 @@ impl ClientSnapshot {
 
     /// Returns the "resend count" of the last request, if it was a retry.
     ///
-    /// The resend count of the initial attempt is `None`, and starts at 1 for each retry attempt
-    /// made.
+    /// Only dispatched requests count. The first send has no resend attribute,
+    /// even if credentials failed on an earlier logical attempt.
     ///
     /// Use with the "http.request.resend_count" attribute after casting to `i64`.
     pub fn http_resend_count(&self) -> Option<u32> {
@@ -789,5 +819,39 @@ mod tests {
         }
         let snap = recorder.client_snapshot();
         assert_eq!(snap.http_resend_count(), Some(1));
+    }
+
+    #[cfg(feature = "_internal-http-client")]
+    #[tokio::test]
+    async fn clear_http_response_resets_prior_response_fields() {
+        let server = Server::run();
+        server.expect(
+            Expectation::matching(method_path("GET", "/v1/test-only"))
+                .respond_with(status_code(503).body("unavailable")),
+        );
+        let url = server.url_str("/v1/test-only");
+
+        let recorder = RequestRecorder::new(TEST_INFO);
+        let _ = recorder
+            .clone()
+            .scope(simulate_http_client_transport_layer(&url))
+            .await;
+
+        let before = recorder.client_snapshot();
+        assert_eq!(before.http_status_code(), Some(503), "{before:?}");
+        assert!(before.network_peer_address().is_some(), "{before:?}");
+        assert_eq!(before.http_response_body_size(), Some(11), "{before:?}");
+
+        recorder.clear_http_response();
+
+        let after = recorder.client_snapshot();
+        assert_eq!(after.http_status_code(), None, "{after:?}");
+        assert_eq!(after.network_peer_address(), None, "{after:?}");
+        assert_eq!(after.network_peer_port(), None, "{after:?}");
+        assert_eq!(after.http_response_body_size(), None, "{after:?}");
+        assert_eq!(after.http_resend_count(), None, "{after:?}");
+        assert_eq!(after.rpc_system(), Some("http"), "{after:?}");
+        assert_eq!(after.sanitized_url(), Some(url.as_str()), "{after:?}");
+        assert_eq!(after.http_method(), Some("GET"), "{after:?}");
     }
 }

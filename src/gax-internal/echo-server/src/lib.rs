@@ -68,12 +68,51 @@ pub async fn start_with_paused_time() -> anyhow::Result<(String, JoinHandle<()>)
 }
 
 async fn start_internal(paused_time: bool) -> anyhow::Result<(String, JoinHandle<()>)> {
-    let (active_sleeps_tx, mut active_sleeps_rx) = watch::channel(0usize);
+    let (active_sleeps_tx, active_sleeps_rx) = watch::channel(0usize);
     let app = axum::Router::new()
         .route("/echo", axum::routing::get(echo))
         .route("/error", axum::routing::get(error))
         .route("/stream", axum::routing::get(stream))
         .with_state(active_sleeps_tx);
+    serve(app, paused_time, active_sleeps_rx).await
+}
+
+/// A loopback endpoint for a single request with optional retries. The clock
+/// runs during auth, backoff and server delay, but not during socket I/O.
+///
+/// `sleeps` is a reference count of active simulated sleeps shared with
+/// `ActiveSleepGuard`; callers must update it with `send_modify` rather than
+/// `send_replace`.
+pub async fn start_deadline_server(
+    first_status: StatusCode,
+    delay: std::time::Duration,
+    hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    sleeps: watch::Sender<usize>,
+) -> anyhow::Result<(String, JoinHandle<()>)> {
+    let rx = sleeps.subscribe();
+    let app = axum::Router::new().route(
+        "/test",
+        axum::routing::get(move || async move {
+            let hit = hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if !delay.is_zero() {
+                let _guard = ActiveSleepGuard::enter(&sleeps);
+                tokio::time::sleep(delay).await;
+            }
+            if hit == 0 && !first_status.is_success() {
+                (first_status, "unavailable")
+            } else {
+                (StatusCode::OK, r#"{"hello":"world"}"#)
+            }
+        }),
+    );
+    serve(app, true, rx).await
+}
+
+async fn serve(
+    app: axum::Router,
+    paused_time: bool,
+    mut active_sleeps_rx: watch::Receiver<usize>,
+) -> anyhow::Result<(String, JoinHandle<()>)> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let server = tokio::spawn(async move {

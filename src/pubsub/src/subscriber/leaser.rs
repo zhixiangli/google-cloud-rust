@@ -750,9 +750,10 @@ pub(super) mod tests {
 
         leaser.confirmed_nack(test_ids(0..10)).await;
 
-        // Since mock_backoff is exactly 5 secs, we expect 2 retries to take exactly 10
-        // secs to cross the time limit threshold.
-        assert_eq!(start.elapsed(), Duration::from_secs(10));
+        // With a 10s time limit and 5s backoff, the first retry sleeps 5s; the
+        // second retry would wake at the 10s deadline with no remaining budget,
+        // so the retry loop exhausts at 5s.
+        assert_eq!(start.elapsed(), Duration::from_secs(5));
 
         let confirmed_nacks = confirmed_rx.recv().await.expect("results were not sent");
 
@@ -877,9 +878,10 @@ pub(super) mod tests {
 
         leaser.eo_extend(test_ids(0..10)).await;
 
-        // Since mock_backoff is exactly 5 secs, we expect 2 retries to take exactly 10
-        // secs to cross the time limit threshold.
-        assert_eq!(start.elapsed(), Duration::from_secs(10));
+        // With a 10s time limit and 5s backoff, the first retry sleeps 5s; the
+        // second retry would wake at the 10s deadline with no remaining budget,
+        // so the retry loop exhausts at 5s.
+        assert_eq!(start.elapsed(), Duration::from_secs(5));
 
         let confirmed_extends = eo_extend_rx.recv().await.expect("results were not sent");
 

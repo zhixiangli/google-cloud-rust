@@ -67,6 +67,7 @@ pub fn tracing_enabled(config: &ClientConfig) -> bool {
 
 /// Resolve the effective per-attempt timeout for a request, taking into
 /// account a per-request attempt timeout and an optional client-level default.
+#[cfg(feature = "_internal-grpc-client")]
 pub(crate) fn resolve_effective_timeout(
     options: &google_cloud_gax::options::RequestOptions,
     client_attempt_timeout: Option<std::time::Duration>,
@@ -83,6 +84,39 @@ pub(crate) fn resolve_effective_timeout(
         (Some(t), None) => Some(t),
         (Some(a), Some(r)) => Some(std::cmp::min(a, r)),
     }
+}
+
+/// Returns the earlier of two optional monotonic deadlines.
+#[cfg(feature = "_internal-http-client")]
+fn earlier_deadline(
+    a: Option<tokio::time::Instant>,
+    b: Option<tokio::time::Instant>,
+) -> Option<tokio::time::Instant> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(std::cmp::min(x, y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+/// Resolve the effective monotonic deadline for an attempt, taking into
+/// account a per-request attempt timeout, an optional client-level default,
+/// and an optional retry-loop deadline.
+#[cfg(feature = "_internal-http-client")]
+pub(crate) fn resolve_attempt_deadline(
+    options: &google_cloud_gax::options::RequestOptions,
+    client_attempt_timeout: Option<std::time::Duration>,
+    retry_deadline: Option<tokio::time::Instant>,
+    now: tokio::time::Instant,
+) -> Option<tokio::time::Instant> {
+    let attempt_deadline = options
+        .attempt_timeout()
+        .as_ref()
+        .copied()
+        .or(client_attempt_timeout)
+        .and_then(|d| now.checked_add(d));
+    earlier_deadline(attempt_deadline, retry_deadline)
 }
 
 #[cfg(test)]
@@ -224,6 +258,49 @@ mod tests {
             config.extensions.get::<TracingOverride>(),
             Some(&TracingOverride(true)),
             "the last inserted value wins"
+        );
+    }
+
+    #[cfg(feature = "_internal-http-client")]
+    #[tokio::test(start_paused = true)]
+    async fn resolve_attempt_deadline_cases() {
+        use std::time::Duration;
+
+        let now = tokio::time::Instant::now();
+        let mut opts = google_cloud_gax::options::RequestOptions::default();
+
+        // Neither attempt timeout nor retry deadline -> unbounded.
+        assert_eq!(resolve_attempt_deadline(&opts, None, None, now), None);
+
+        // Retry deadline only.
+        let retry = now + Duration::from_secs(10);
+        assert_eq!(
+            resolve_attempt_deadline(&opts, None, Some(retry), now),
+            Some(retry)
+        );
+
+        // Client attempt timeout shorter than retry deadline wins.
+        assert_eq!(
+            resolve_attempt_deadline(&opts, Some(Duration::from_secs(3)), Some(retry), now),
+            Some(now + Duration::from_secs(3))
+        );
+
+        // Per-request attempt timeout overrides client default, clamped by retry deadline.
+        opts.set_attempt_timeout(Duration::from_secs(20));
+        assert_eq!(
+            resolve_attempt_deadline(&opts, Some(Duration::from_secs(3)), Some(retry), now),
+            Some(retry)
+        );
+
+        // Overflowing Duration::MAX attempt timeout is treated as unbounded (no panic).
+        opts.set_attempt_timeout(Duration::MAX);
+        assert_eq!(
+            resolve_attempt_deadline(&opts, Some(Duration::from_secs(3)), None, now),
+            None
+        );
+        assert_eq!(
+            resolve_attempt_deadline(&opts, Some(Duration::from_secs(3)), Some(retry), now),
+            Some(retry)
         );
     }
 }

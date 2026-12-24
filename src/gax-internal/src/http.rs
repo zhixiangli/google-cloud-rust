@@ -46,7 +46,7 @@ use google_cloud_gax::polling_error_policy::{
     Aip194Strict as PollingAip194Strict, PollingErrorPolicy,
 };
 use google_cloud_gax::response::{Parts, Response};
-use google_cloud_gax::retry_loop_internal::retry_loop;
+use google_cloud_gax::retry_loop_internal::{RetryAttempt, RetryLoop};
 use google_cloud_gax::retry_policy::{
     Aip194Strict as RetryAip194Strict, RetryPolicy, RetryPolicyExt as _,
 };
@@ -57,7 +57,30 @@ use reqwest::Method;
 use std::any::Any;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::time::Instant;
 use tracing::Instrument;
+
+/// Request preparation may finish well before dispatch (e.g. with tracing).
+/// Keep the absolute deadline until the actual handoff to reqwest.
+struct PreparedRequest {
+    request: reqwest::Request,
+    deadline: Option<Instant>,
+}
+
+impl PreparedRequest {
+    fn into_request(mut self) -> Result<reqwest::Request> {
+        if let Some(deadline) = self.deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(Error::timeout(
+                    "request deadline exceeded before sending request",
+                ));
+            }
+            *self.request.timeout_mut() = Some(remaining);
+        }
+        Ok(self.request)
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct ReqwestClient {
@@ -348,54 +371,63 @@ impl ReqwestClient {
         options: RequestOptions,
         attempt_info: AttemptInfo,
     ) -> Result<reqwest::Response> {
-        let request = self
-            .request(builder, &options, attempt_info.remaining_time)
+        let now = Instant::now();
+        let retry_deadline = attempt_info.remaining_time.and_then(|d| now.checked_add(d));
+        let prepared = self
+            .request_with_deadline(builder, &options, retry_deadline, now)
             .await?;
-        if self._tracing_enabled {
-            return self
-                .execute_http_traced(request, options, attempt_info)
-                .await;
+        if !self._tracing_enabled {
+            return self.dispatch(prepared)?.await;
         }
-        self.execute_http_inner(request).await
+        let span = create_http_attempt_span(&prepared.request, &options, self.instrumentation);
+        async {
+            let pending = self.dispatch(prepared)?;
+            crate::observability::http_tracing::record_dispatch(&span, attempt_info.attempt_count);
+            pending.await
+        }
+        .instrument(span.clone())
+        .await
+        .record_http(&span)
     }
 
-    async fn execute_http_traced(
+    // Reqwest starts its relative timeout in execute(), not when building the
+    // request. Do all synchronous preparation before converting the deadline.
+    fn dispatch(
         &self,
-        request: reqwest::Request,
-        options: RequestOptions,
-        attempt_info: AttemptInfo,
-    ) -> Result<reqwest::Response> {
-        let span = create_http_attempt_span(
-            &request,
-            &options,
-            self.instrumentation,
-            attempt_info.attempt_count,
-        );
-        if let Some(recorder) = RequestRecorder::current() {
-            recorder.on_http_request(&request);
-        }
-        let result = self
-            .execute_http_inner(request)
-            .instrument(span.clone())
-            .await;
-        if let Some(recorder) = RequestRecorder::current() {
-            match &result {
-                Ok(r) => recorder.on_http_response(r),
-                Err(e) => recorder.on_http_error(e),
-            }
-        }
-        result.record_http(&span)
-    }
-
-    async fn execute_http_inner(&self, mut request: reqwest::Request) -> Result<reqwest::Response> {
-        // We want to send the tracing propagation headers even if tracing is disabled in the
-        // client. A global trace (say from the incoming HTTP request to Cloud Run) could be
-        // propagated.
+        mut prepared: PreparedRequest,
+    ) -> Result<impl Future<Output = Result<reqwest::Response>>> {
+        // Propagate a caller's trace even when client tracing is disabled.
         crate::observability::propagation::inject_context(
             &tracing::Span::current(),
-            request.headers_mut(),
+            prepared.request.headers_mut(),
         );
-        self.inner.execute(request).await.map_err(map_send_error)
+        let recorder = if self._tracing_enabled {
+            RequestRecorder::current()
+        } else {
+            None
+        };
+        let snapshot = recorder
+            .as_ref()
+            .map(|_| RequestRecorder::http_snapshot(&prepared.request));
+        let request = prepared.into_request().inspect_err(|_| {
+            if let Some(recorder) = &recorder {
+                recorder.clear_http_response();
+            }
+        })?;
+        let pending = self.inner.execute(request);
+        if let (Some(recorder), Some(snapshot)) = (&recorder, snapshot) {
+            recorder.on_http_dispatch(snapshot);
+        }
+        Ok(async move {
+            let result = pending.await.map_err(map_send_error);
+            if let Some(recorder) = recorder {
+                match &result {
+                    Ok(r) => recorder.on_http_response(r),
+                    Err(e) => recorder.on_http_error(e),
+                }
+            }
+            result
+        })
     }
 
     #[deprecated]
@@ -411,12 +443,14 @@ impl ReqwestClient {
         builder: reqwest::RequestBuilder,
         options: RequestOptions,
         remaining_time: Option<std::time::Duration>,
-        attempt_count: u32,
+        mut attempt_count: u32,
     ) -> Result<Response<impl futures::Stream<Item = Result<bytes::Bytes>>>> {
         use futures::TryStreamExt;
 
+        let now = Instant::now();
+        let retry_deadline = remaining_time.and_then(|d| now.checked_add(d));
         let response = self
-            .request_attempt(builder, &options, remaining_time, attempt_count)
+            .request_attempt(builder, &options, retry_deadline, now, &mut attempt_count)
             .await?;
 
         let response = http::Response::from(response);
@@ -453,39 +487,74 @@ impl ReqwestClient {
         let backoff = self.get_backoff_policy(&options);
         let this = self.clone();
 
-        let mut attempt_count = 0u32;
+        // The scheduler counts auth failures as attempts. HTTP resends count
+        // only requests actually handed to reqwest.
+        let mut dispatched = 0u32;
 
-        let inner = async move |d| {
+        let inner = async move |attempt: RetryAttempt| {
+            let now = Instant::now();
             let builder = builder
                 .try_clone()
                 .expect("client libraries only create builders where `try_clone()` succeeds");
 
-            let current_attempt = attempt_count;
-            attempt_count += 1;
-
+            let retry_deadline = attempt.deadline().map(Instant::from_std);
             let response = this
-                .request_attempt(builder, &options, d, current_attempt)
+                .request_attempt(builder, &options, retry_deadline, now, &mut dispatched)
                 .await?;
             self::to_http_response(response).await
         };
         let sleep = async |d| tokio::time::sleep(d).await;
-        retry_loop(inner, sleep, idempotent, throttler, retry, backoff).await
+        RetryLoop::new(idempotent, throttler, retry, backoff)
+            .run(inner, sleep)
+            .await
     }
 
     async fn request(
         &self,
-        mut builder: reqwest::RequestBuilder,
+        builder: reqwest::RequestBuilder,
         options: &RequestOptions,
         remaining_time: Option<std::time::Duration>,
     ) -> Result<reqwest::Request> {
-        let timeout = crate::options::resolve_effective_timeout(
+        let now = Instant::now();
+        let retry_deadline = remaining_time.and_then(|d| now.checked_add(d));
+        self.request_with_deadline(builder, options, retry_deadline, now)
+            .await?
+            .into_request()
+    }
+
+    async fn request_with_deadline(
+        &self,
+        builder: reqwest::RequestBuilder,
+        options: &RequestOptions,
+        retry_deadline: Option<Instant>,
+        now: Instant,
+    ) -> Result<PreparedRequest> {
+        self.build_request_with_deadline(builder, options, retry_deadline, now)
+            .await
+            .inspect_err(|_| {
+                if let Some(recorder) = self
+                    ._tracing_enabled
+                    .then(RequestRecorder::current)
+                    .flatten()
+                {
+                    recorder.clear_http_response();
+                }
+            })
+    }
+
+    async fn build_request_with_deadline(
+        &self,
+        builder: reqwest::RequestBuilder,
+        options: &RequestOptions,
+        retry_deadline: Option<Instant>,
+        now: Instant,
+    ) -> Result<PreparedRequest> {
+        let deadline = crate::options::resolve_attempt_deadline(
             options,
             self.attempt_timeout,
-            remaining_time,
+            retry_deadline,
+            now,
         );
-        if let Some(timeout) = timeout {
-            builder = builder.timeout(timeout);
-        }
 
         use google_cloud_gax::options::internal::RequestOptionsExt;
         let mut headers = options
@@ -496,7 +565,20 @@ impl ReqwestClient {
         // Sanitize user custom headers by stripping away any keys conflicting with system headers or authentication headers.
         sanitize_custom_headers(&mut headers);
 
-        let cred_headers = match self.cred.headers(Extensions::new()).await {
+        let cred_result = match deadline {
+            Some(deadline) => {
+                if Instant::now() >= deadline {
+                    return Err(Error::timeout(
+                        "request deadline exceeded before authentication",
+                    ));
+                }
+                tokio::time::timeout_at(deadline, self.cred.headers(Extensions::new()))
+                    .await
+                    .map_err(Error::timeout)?
+            }
+            None => self.cred.headers(Extensions::new()).await,
+        };
+        let cred_headers = match cred_result {
             Err(e) => return Err(Error::authentication(e)),
             Ok(CacheableResource::New { data, .. }) => data,
             Ok(CacheableResource::NotModified) => unreachable!("headers are not cached"),
@@ -524,67 +606,50 @@ impl ReqwestClient {
             );
         }
 
-        builder = builder.headers(headers);
-
-        builder.build().map_err(map_send_error)
+        // Avoid starting a transport span if auth already used up the budget.
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(Error::timeout(
+                "request deadline exceeded before sending request",
+            ));
+        }
+        let request = builder.headers(headers).build().map_err(map_send_error)?;
+        Ok(PreparedRequest { request, deadline })
     }
 
     async fn request_attempt(
         &self,
         builder: reqwest::RequestBuilder,
         options: &RequestOptions,
-        remaining_time: Option<std::time::Duration>,
-        _attempt_count: u32,
+        retry_deadline: Option<Instant>,
+        now: Instant,
+        dispatched: &mut u32,
     ) -> Result<reqwest::Response> {
-        let request = self.request(builder, options, remaining_time).await?;
-        if self._tracing_enabled {
-            return self
-                .request_attempt_traced(request, options, _attempt_count)
-                .await;
+        let prepared = self
+            .request_with_deadline(builder, options, retry_deadline, now)
+            .await?;
+        if !self._tracing_enabled {
+            return Self::check_status(self.dispatch(prepared)?.await?).await;
         }
-        self.request_attempt_inner(request).await
-    }
-
-    async fn request_attempt_traced(
-        &self,
-        request: reqwest::Request,
-        options: &RequestOptions,
-        attempt_count: u32,
-    ) -> Result<reqwest::Response> {
-        let span = create_http_attempt_span(&request, options, self.instrumentation, attempt_count);
-        if let Some(recorder) = RequestRecorder::current() {
-            recorder.on_http_request(&request);
-        }
-        let pending = self.request_attempt_inner(request);
-        let pending = crate::observability::WithTransportLogging::new(pending);
+        let span = create_http_attempt_span(&prepared.request, options, self.instrumentation);
         let metric = self
             .transport_metric
             .clone()
             .unwrap_or_else(|| crate::observability::TransportMetric::new(None));
-        let pending =
-            crate::observability::WithTransportMetric::new(metric, pending, attempt_count);
+        let pending = match span.in_scope(|| self.dispatch(prepared)) {
+            Ok(pending) => pending,
+            Err(error) => return Err(error).record_http(&span),
+        };
+        let prior = *dispatched;
+        *dispatched = dispatched.saturating_add(1);
+        crate::observability::http_tracing::record_dispatch(&span, prior);
+        let pending = async move { Self::check_status(pending.await?).await };
+        let pending = crate::observability::WithTransportLogging::new(pending);
+        // Pass the zero-based count of prior dispatches to match grpc_helpers.
+        let pending = crate::observability::WithTransportMetric::new(metric, pending, prior);
         crate::observability::WithTransportSpan::new(span, pending).await
     }
 
-    async fn request_attempt_inner(
-        &self,
-        mut request: reqwest::Request,
-    ) -> Result<reqwest::Response> {
-        // We want to send the tracing propagation headers even if tracing is disabled in the
-        // client. A global trace (say from the incoming HTTP request to Cloud Run) could be
-        // propagated.
-        crate::observability::propagation::inject_context(
-            &tracing::Span::current(),
-            request.headers_mut(),
-        );
-        let result = self.inner.execute(request).await.map_err(map_send_error);
-        if let Some(recorder) = RequestRecorder::current() {
-            match &result {
-                Ok(r) => recorder.on_http_response(r),
-                Err(e) => recorder.on_http_error(e),
-            }
-        }
-        let response = result?;
+    async fn check_status(response: reqwest::Response) -> Result<reqwest::Response> {
         if !response.status().is_success() {
             return self::to_http_error(response).await;
         }
@@ -939,6 +1004,153 @@ mod tests {
         client_artifact: "test-artifact",
         default_host: "test.googleapis.com",
     };
+
+    #[tokio::test]
+    async fn transport_metric_skips_pre_dispatch_failures() -> anyhow::Result<()> {
+        use crate::observability::TransportMetric;
+        use google_cloud_auth::credentials::EntityTag;
+        use google_cloud_auth::errors::CredentialsError;
+        use google_cloud_gax::exponential_backoff::ExponentialBackoffBuilder;
+        use google_cloud_gax::retry_throttler::NeverThrottle;
+        use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
+        use opentelemetry_sdk::metrics::{
+            InMemoryMetricExporter, PeriodicReader, SdkMeterProvider,
+        };
+        use opentelemetry_semantic_conventions::trace::HTTP_RESPONSE_STATUS_CODE;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct FailOnceCredentials(Arc<AtomicUsize>);
+
+        impl CredentialsProvider for FailOnceCredentials {
+            async fn headers(
+                &self,
+                _extensions: Extensions,
+            ) -> AuthResult<CacheableResource<HeaderMap>> {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err(CredentialsError::from_msg(true, "transient auth failure"));
+                }
+                Ok(CacheableResource::New {
+                    data: HeaderMap::new(),
+                    entity_tag: EntityTag::default(),
+                })
+            }
+
+            async fn universe_domain(&self) -> Option<String> {
+                None
+            }
+        }
+
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporter.clone()).build())
+            .build();
+        let server = Server::run();
+        server.expect(
+            Expectation::matching(request::method_path("GET", "/retry"))
+                .times(2)
+                .respond_with(cycle![
+                    status_code(503).body("unavailable"),
+                    status_code(200).body("{}")
+                ]),
+        );
+        let auth_calls = Arc::new(AtomicUsize::new(0));
+        let mut config = ClientConfig::default();
+        config.tracing = true;
+        config.cred = Some(Credentials::from(FailOnceCredentials(auth_calls.clone())));
+        let mut client = ReqwestClient::new(config, &server.url_str("/")).await?;
+        client.transport_metric = Some(TransportMetric::new_with_provider(
+            Some(&TEST_INSTRUMENTATION_INFO),
+            Arc::new(provider.clone()),
+        ));
+        let mut options = RequestOptions::default();
+        options.set_idempotency(true);
+        options.set_retry_throttler(NeverThrottle);
+        options.set_backoff_policy(
+            ExponentialBackoffBuilder::default()
+                .with_initial_delay(Duration::from_millis(1))
+                .build()?,
+        );
+        let request = client.builder(Method::GET, "/retry".into());
+        RequestRecorder::new(TEST_INSTRUMENTATION_INFO)
+            .scope(client.execute::<NoBody, wkt::Empty>(request, None, options))
+            .await?;
+        assert_eq!(auth_calls.load(Ordering::SeqCst), 3);
+        provider.force_flush()?;
+        let metrics = exporter.get_finished_metrics()?;
+        let metric = metrics
+            .iter()
+            .flat_map(|m| m.scope_metrics())
+            .flat_map(|m| m.metrics())
+            .find(|m| m.name() == "gcp.client.attempt.duration")
+            .unwrap();
+        let AggregatedMetrics::F64(MetricData::Histogram(hist)) = metric.data() else {
+            panic!("expected a duration histogram")
+        };
+        let mut statuses = Vec::new();
+        let mut total_count = 0;
+        for point in hist.data_points() {
+            total_count += point.count();
+            let status = point
+                .attributes()
+                .find(|kv| kv.key.as_str() == HTTP_RESPONSE_STATUS_CODE)
+                .unwrap()
+                .value
+                .to_string();
+            statuses.push(status);
+        }
+        statuses.sort();
+        assert_eq!(total_count, 2);
+        assert_eq!(statuses, ["200", "503"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn uninstrumented_pre_dispatch_error_preserves_outer_recorder() -> anyhow::Result<()> {
+        let recorder = RequestRecorder::new(TEST_INSTRUMENTATION_INFO);
+        let outer_req =
+            reqwest::Request::new(Method::GET, "https://test.googleapis.com/outer".parse()?);
+        recorder.on_http_request(&outer_req);
+        let outer_resp = resp_from_code_content(reqwest::StatusCode::SERVICE_UNAVAILABLE, "err")?;
+        recorder.on_http_response(&outer_resp);
+        assert_eq!(recorder.client_snapshot().http_status_code(), Some(503));
+
+        let mut config = ClientConfig::default();
+        config.tracing = false;
+        config
+            .extensions
+            .insert(crate::options::TracingOverride(false));
+        config.cred = Some(Anonymous::new().build());
+        let client = ReqwestClient::new(config, "http://127.0.0.1:1").await?;
+        assert!(!client._tracing_enabled);
+
+        let mut options = RequestOptions::default();
+        options.set_attempt_timeout(Duration::ZERO);
+        let err = recorder
+            .clone()
+            .scope(client.execute::<NoBody, wkt::Empty>(
+                client.builder(Method::GET, "/inner".into()),
+                None,
+                options.clone(),
+            ))
+            .await
+            .unwrap_err();
+        assert!(err.is_timeout(), "{err:?}");
+        assert_eq!(recorder.client_snapshot().http_status_code(), Some(503));
+
+        let err = recorder
+            .clone()
+            .scope(
+                client
+                    .http_builder(Method::GET, "/inner")
+                    .send(options, AttemptInfo::new(0)),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.is_timeout(), "{err:?}");
+        assert_eq!(recorder.client_snapshot().http_status_code(), Some(503));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn reqwest_client_new() {
@@ -1599,6 +1811,267 @@ mod tests {
             response.headers().get("location"),
             Some(&HeaderValue::from_str(&trap_url)?)
         );
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct SlowCredentials {
+        delay: Duration,
+    }
+
+    impl CredentialsProvider for SlowCredentials {
+        async fn headers(
+            &self,
+            _extensions: Extensions,
+        ) -> AuthResult<CacheableResource<HeaderMap>> {
+            use google_cloud_auth::credentials::EntityTag;
+            tokio::time::sleep(self.delay).await;
+            Ok(CacheableResource::New {
+                data: HeaderMap::new(),
+                entity_tag: EntityTag::default(),
+            })
+        }
+
+        async fn universe_domain(&self) -> Option<String> {
+            None
+        }
+    }
+
+    #[test_case(Duration::from_secs(5), true; "slow auth exceeding attempt_timeout")]
+    #[test_case(Duration::from_millis(100), true; "auth finishing at attempt_timeout boundary")]
+    #[test_case(Duration::from_secs(5), false; "slow auth exceeding retry time limit")]
+    #[test_case(Duration::from_millis(100), false; "auth finishing at retry time limit boundary")]
+    #[tokio::test(start_paused = true)]
+    async fn slow_auth_exceeding_deadline_fails_before_http_send(
+        auth_delay: Duration,
+        use_attempt_timeout: bool,
+    ) -> anyhow::Result<()> {
+        use google_cloud_gax::retry_policy::{AlwaysRetry, RetryPolicyExt};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let _server = tokio::spawn(async move {
+            while let Ok((_socket, _)) = listener.accept().await {
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let mut config = ClientConfig::default();
+        config.cred = Some(Credentials::from(SlowCredentials { delay: auth_delay }));
+        let client = ReqwestClient::new(config, &endpoint).await?;
+
+        let budget = Duration::from_millis(100);
+        let mut options = RequestOptions::default();
+        if use_attempt_timeout {
+            options.set_attempt_timeout(budget);
+        } else {
+            options.set_retry_policy(AlwaysRetry.with_time_limit(budget));
+        }
+
+        let start = Instant::now();
+        let builder = client.builder(Method::GET, "v1/resource".to_string());
+        let err = client
+            .execute::<NoBody, wkt::Empty>(builder, None, options)
+            .await
+            .expect_err("slow auth past deadline must fail with timeout");
+
+        assert!(err.is_timeout(), "{err:?}");
+        assert_eq!(start.elapsed(), budget);
+        tokio::task::yield_now().await;
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "no HTTP request may be sent once auth exceeds deadline"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_auth_exceeding_deadline_in_execute_http_fails_before_send() -> anyhow::Result<()>
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let _server = tokio::spawn(async move {
+            while let Ok((_socket, _)) = listener.accept().await {
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let mut config = ClientConfig::default();
+        config.cred = Some(Credentials::from(SlowCredentials {
+            delay: Duration::from_secs(5),
+        }));
+        let client = ReqwestClient::new(config, &endpoint).await?;
+
+        let budget = Duration::from_millis(100);
+        let start = Instant::now();
+        let err = client
+            .http_builder(Method::GET, "v1/resource")
+            .send(
+                RequestOptions::default(),
+                AttemptInfo::new(0).set_remaining_time(budget),
+            )
+            .await
+            .expect_err("slow auth past AttemptInfo budget must fail with timeout");
+
+        assert!(err.is_timeout(), "{err:?}");
+        assert_eq!(start.elapsed(), budget);
+        tokio::task::yield_now().await;
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn auth_time_reduces_request_timeout_budget() -> anyhow::Result<()> {
+        let mut config = ClientConfig::default();
+        config.cred = Some(Credentials::from(SlowCredentials {
+            delay: Duration::from_millis(600),
+        }));
+        let client = ReqwestClient::new(config, "http://127.0.0.1:1").await?;
+
+        let builder = client.builder(Method::GET, "v1/resource".to_string());
+        let request = client
+            .request(
+                builder,
+                &RequestOptions::default(),
+                Some(Duration::from_secs(1)),
+            )
+            .await?;
+        assert_eq!(
+            request.timeout().copied(),
+            Some(Duration::from_millis(400)),
+            "timeout on built request must reflect post-auth remaining budget"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_auth_timeout_does_not_cancel_shared_background_refresh() -> anyhow::Result<()> {
+        use google_cloud_auth::credentials::EntityTag;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::sync::watch;
+
+        #[derive(Debug)]
+        struct SharedBackgroundRefreshCredentials {
+            rx: watch::Receiver<bool>,
+        }
+
+        impl CredentialsProvider for SharedBackgroundRefreshCredentials {
+            async fn headers(
+                &self,
+                _extensions: Extensions,
+            ) -> AuthResult<CacheableResource<HeaderMap>> {
+                let mut rx = self.rx.clone();
+                while !*rx.borrow_and_update() {
+                    let _ = rx.changed().await;
+                }
+                Ok(CacheableResource::New {
+                    data: HeaderMap::new(),
+                    entity_tag: EntityTag::default(),
+                })
+            }
+
+            async fn universe_domain(&self) -> Option<String> {
+                None
+            }
+        }
+
+        let (tx, rx) = watch::channel(false);
+        let refresh_completed = Arc::new(AtomicBool::new(false));
+        let refresh_completed_clone = refresh_completed.clone();
+        let refresh_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            refresh_completed_clone.store(true, Ordering::SeqCst);
+            let _ = tx.send(true);
+        });
+
+        let mut config = ClientConfig::default();
+        config.cred = Some(Credentials::from(SharedBackgroundRefreshCredentials { rx }));
+        let client = ReqwestClient::new(config, "http://127.0.0.1:1").await?;
+
+        let mut options = RequestOptions::default();
+        options.set_attempt_timeout(Duration::from_millis(100));
+        let start = Instant::now();
+        let builder = client.builder(Method::GET, "v1/resource".to_string());
+        let err = client
+            .execute::<NoBody, wkt::Empty>(builder, None, options)
+            .await
+            .expect_err("caller should time out at 100ms");
+
+        assert!(err.is_timeout(), "{err:?}");
+        assert_eq!(start.elapsed(), Duration::from_millis(100));
+        assert!(!refresh_completed.load(Ordering::SeqCst));
+
+        // Advancing virtual time lets the shared background refresh finish cleanly.
+        tokio::time::advance(Duration::from_millis(500)).await;
+        refresh_task.await?;
+        assert!(refresh_completed.load(Ordering::SeqCst));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn zero_and_max_attempt_timeout_edge_cases() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct CountingCredentials(Arc<AtomicUsize>);
+
+        impl CredentialsProvider for CountingCredentials {
+            async fn headers(
+                &self,
+                _extensions: Extensions,
+            ) -> AuthResult<CacheableResource<HeaderMap>> {
+                use google_cloud_auth::credentials::EntityTag;
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(CacheableResource::New {
+                    data: HeaderMap::new(),
+                    entity_tag: EntityTag::default(),
+                })
+            }
+
+            async fn universe_domain(&self) -> Option<String> {
+                None
+            }
+        }
+
+        let auth_calls = Arc::new(AtomicUsize::new(0));
+        let mut config = ClientConfig::default();
+        config.cred = Some(Credentials::from(CountingCredentials(auth_calls.clone())));
+        let client = ReqwestClient::new(config, "http://127.0.0.1:1").await?;
+
+        // Zero attempt timeout fails before calling credentials.
+        let mut zero_opts = RequestOptions::default();
+        zero_opts.set_attempt_timeout(Duration::ZERO);
+        let err = client
+            .request(
+                client.builder(Method::GET, "v1/resource".to_string()),
+                &zero_opts,
+                None,
+            )
+            .await
+            .expect_err("zero attempt timeout should fail immediately");
+        assert!(err.is_timeout(), "{err:?}");
+        assert_eq!(auth_calls.load(Ordering::SeqCst), 0);
+
+        // Duration::MAX attempt timeout does not overflow and leaves timeout unbounded.
+        let mut max_opts = RequestOptions::default();
+        max_opts.set_attempt_timeout(Duration::MAX);
+        let request = client
+            .request(
+                client.builder(Method::GET, "v1/resource".to_string()),
+                &max_opts,
+                None,
+            )
+            .await?;
+        assert_eq!(request.timeout(), None);
+        assert_eq!(auth_calls.load(Ordering::SeqCst), 1);
         Ok(())
     }
 }

@@ -101,10 +101,11 @@ pub trait RetryPolicy: Send + Sync + std::fmt::Debug {
     /// policy. The retry loop can use this value to adjust the next RPC
     /// timeout. For policies that are not time based this returns `None`.
     ///
-    /// # Parameters
-    /// * `_state` - the state of the retry loop.
-    /// * `attempt_count` - the number of attempts. This method is called before
-    ///   the first attempt, so the first value is zero.
+    /// The retry loop may query the same attempt count more than once, including
+    /// before and after backoff. The first query has an attempt count of zero.
+    /// A later answer may shorten an established deadline, but cannot extend
+    /// or remove it. If the delay would reach or exceed the deadline, the loop
+    /// stops without sleeping or starting another attempt.
     #[cfg_attr(not(feature = "_internal-semver"), doc(hidden))]
     fn remaining_time(&self, _state: &RetryState) -> Option<Duration> {
         None

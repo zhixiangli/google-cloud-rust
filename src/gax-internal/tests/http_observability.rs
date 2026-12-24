@@ -773,4 +773,367 @@ mod tests {
             execute_http_transport_stub(client));
         pending.await
     }
+
+    mod deadlines {
+        use super::*;
+        use google_cloud_auth::credentials::{
+            CacheableResource, Credentials, CredentialsProvider, EntityTag,
+        };
+        use google_cloud_auth::errors::CredentialsError;
+        use google_cloud_gax::backoff_policy::BackoffPolicy;
+        use google_cloud_gax::retry_state::RetryState;
+        use google_cloud_gax::retry_throttler::NeverThrottle;
+        use http::{Extensions, HeaderMap};
+        use pretty_assertions::assert_eq;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use test_case::test_case;
+        use tokio::sync::watch;
+        use tokio::time::Instant;
+
+        #[derive(Clone, Debug)]
+        struct Timing {
+            auth_ms: [u64; 2],
+            calls: Arc<AtomicUsize>,
+            sleeps: watch::Sender<usize>,
+            client_sleeping: Arc<AtomicBool>,
+        }
+
+        impl Timing {
+            fn set_client_sleeping(&self, active: bool) {
+                if self.client_sleeping.swap(active, Ordering::SeqCst) != active {
+                    self.sleeps.send_modify(|n| {
+                        if active {
+                            *n += 1;
+                        } else {
+                            *n = n.checked_sub(1).expect("active sleep count underflow");
+                        }
+                    });
+                }
+            }
+        }
+
+        impl CredentialsProvider for Timing {
+            async fn headers(
+                &self,
+                _: Extensions,
+            ) -> std::result::Result<CacheableResource<HeaderMap>, CredentialsError> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                let delay = self.auth_ms[n];
+                if delay != 0 {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                }
+                // Release the client's simulated sleep slot until backoff runs.
+                self.set_client_sleeping(false);
+                Ok(CacheableResource::New {
+                    data: HeaderMap::new(),
+                    entity_tag: EntityTag::default(),
+                })
+            }
+            async fn universe_domain(&self) -> Option<String> {
+                None
+            }
+        }
+
+        impl BackoffPolicy for Timing {
+            fn on_failure(&self, _: &RetryState) -> Duration {
+                self.set_client_sleeping(true);
+                Duration::from_millis(120)
+            }
+        }
+
+        struct Fixture {
+            client: ReqwestClient,
+            calls: Arc<AtomicUsize>,
+            hits: Arc<AtomicUsize>,
+            server: tokio::task::JoinHandle<()>,
+        }
+
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                self.server.abort();
+            }
+        }
+
+        impl Fixture {
+            async fn new(
+                auth_ms: [u64; 2],
+                status: StatusCode,
+                delay_ms: u64,
+            ) -> anyhow::Result<Self> {
+                let (sleeps, _) = watch::channel(1);
+                let calls = Arc::new(AtomicUsize::new(0));
+                let hits = Arc::new(AtomicUsize::new(0));
+                let (endpoint, server) = echo_server::start_deadline_server(
+                    status,
+                    Duration::from_millis(delay_ms),
+                    hits.clone(),
+                    sleeps.clone(),
+                )
+                .await?;
+                let timing = Timing {
+                    auth_ms,
+                    calls: calls.clone(),
+                    sleeps,
+                    client_sleeping: Arc::new(AtomicBool::new(true)),
+                };
+                let mut config = ClientConfig::default();
+                config.tracing = true;
+                config.cred = Some(Credentials::from(timing.clone()));
+                config.backoff_policy = Some(Arc::new(timing));
+                let client = ReqwestClient::new(config, &endpoint)
+                    .await?
+                    .with_instrumentation(&TEST_INSTRUMENTATION_INFO);
+                Ok(Self {
+                    client,
+                    calls,
+                    hits,
+                    server,
+                })
+            }
+
+            async fn execute(&self, mut options: RequestOptions) -> Result<Response<TestResponse>> {
+                options.set_idempotency(true);
+                options.set_retry_throttler(NeverThrottle);
+                let request = self.client.builder(Method::GET, "/test".into());
+                let metric = DurationMetric::new(&TEST_INSTRUMENTATION_INFO);
+                let (_span, pending) = google_cloud_gax_internal::client_request_signals!(
+                    metric: metric, info: *TEST_INSTRUMENTATION_INFO, method: "test",
+                    self.client.execute(request,None::<NoBody>,options));
+                pending.await
+            }
+        }
+
+        #[test_case(true; "attempt_timeout")]
+        #[test_case(false; "retry time limit")]
+        #[tokio::test(start_paused = true)]
+        async fn auth_time_reduces_remaining_http_timeout(per_attempt: bool) -> anyhow::Result<()> {
+            let fix = Fixture::new([200, 0], StatusCode::OK, 250).await?;
+            let budget = Duration::from_millis(350);
+            let mut options = RequestOptions::default();
+            if per_attempt {
+                options.set_attempt_timeout(budget);
+            } else {
+                options.set_retry_policy(Aip194Strict.with_time_limit(budget));
+            }
+            let start = Instant::now();
+            let err = fix.execute(options).await.unwrap_err();
+            assert!(err.is_timeout(), "{err:?}");
+            assert_eq!(start.elapsed(), budget);
+            assert_eq!(fix.hits.load(Ordering::SeqCst), 1);
+            Ok(())
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn retry_auth_timeout_after_backoff_clears_prior_response() -> anyhow::Result<()> {
+            // 180ms fits a fresh budget, but not the 130ms left after backoff.
+            let fix = Fixture::new([0, 180], StatusCode::SERVICE_UNAVAILABLE, 0).await?;
+            let guard = TestLayer::initialize();
+            let mut options = RequestOptions::default();
+            let budget = Duration::from_millis(250);
+            options.set_retry_policy(Aip194Strict.with_time_limit(budget));
+            let start = Instant::now();
+            let err = fix.execute(options).await.unwrap_err();
+            assert!(err.is_timeout(), "{err:?}");
+            assert_eq!(start.elapsed(), budget);
+            assert_eq!(fix.calls.load(Ordering::SeqCst), 2);
+            assert_eq!(fix.hits.load(Ordering::SeqCst), 1);
+            let spans = TestLayer::capture(&guard);
+            let [client, wire] = spans.as_slice() else {
+                panic!("{spans:?}")
+            };
+            assert_eq!(wire.name, "http_request");
+            assert_eq!(
+                wire.attributes.get("http.response.status_code"),
+                Some(&503_i64.into())
+            );
+            assert_eq!(client.name, "client_request");
+            let got = &client.attributes;
+            assert_eq!(got.get("error.type"), Some(&"CLIENT_TIMEOUT".into()));
+            assert_eq!(got.get("otel.status_code"), Some(&"ERROR".into()));
+            for key in [
+                "http.response.status_code",
+                "network.peer.address",
+                "network.peer.port",
+                "http.request.resend_count",
+            ] {
+                assert!(!got.contains_key(key), "{key}: {got:?}");
+            }
+            Ok(())
+        }
+
+        #[test_case([180,0], StatusCode::OK, 1; "auth timeout is not a resend")]
+        #[test_case([0,0], StatusCode::SERVICE_UNAVAILABLE, 2; "503 causes a resend")]
+        #[tokio::test(start_paused = true)]
+        async fn counts_only_dispatched_requests(
+            auth_ms: [u64; 2],
+            status: StatusCode,
+            sent: usize,
+        ) -> anyhow::Result<()> {
+            let fix = Fixture::new(auth_ms, status, 0).await?;
+            let guard = TestLayer::initialize();
+            let mut options = RequestOptions::default();
+            options.set_attempt_timeout(Duration::from_millis(100));
+            options.set_retry_policy(
+                Aip194Strict
+                    .continue_on_client_timeout()
+                    .with_attempt_limit(2),
+            );
+            assert_eq!(fix.execute(options).await?.into_body().hello, "world");
+            assert_eq!(fix.calls.load(Ordering::SeqCst), 2);
+            assert_eq!(fix.hits.load(Ordering::SeqCst), sent);
+            let spans = TestLayer::capture(&guard);
+            assert_eq!(spans.len(), sent + 1);
+            let key = "http.request.resend_count";
+            assert_eq!(
+                spans[0].attributes.get(key).cloned(),
+                (sent == 2).then(|| 1_i64.into())
+            );
+            for (idx, span) in spans[1..].iter().enumerate() {
+                assert_eq!(span.name, "http_request");
+                assert_eq!(
+                    span.attributes.get(key).cloned(),
+                    (idx > 0).then(|| (idx as i64).into())
+                );
+            }
+            Ok(())
+        }
+
+        // A synchronous tracing subscriber can consume the entire time left
+        // between preparing a request and handing it to the HTTP client.
+        struct SlowSubscriber {
+            target_span: usize,
+            seen: AtomicUsize,
+        }
+
+        impl SlowSubscriber {
+            fn on_span(target_span: usize) -> Self {
+                Self {
+                    target_span,
+                    seen: AtomicUsize::new(0),
+                }
+            }
+        }
+
+        impl tracing_subscriber::Layer<tracing_subscriber::Registry> for SlowSubscriber {
+            fn on_new_span(
+                &self,
+                attrs: &tracing::span::Attributes<'_>,
+                _: &tracing::span::Id,
+                _: tracing_subscriber::layer::Context<'_, tracing_subscriber::Registry>,
+            ) {
+                if attrs.metadata().name() == "http_request"
+                    && self.seen.fetch_add(1, Ordering::SeqCst) == self.target_span
+                {
+                    // Only this synchronous callback consumes time. No assertion
+                    // depends on how fast the executor or socket runs under load.
+                    tokio::time::resume();
+                    std::thread::sleep(Duration::from_millis(20));
+                    tokio::time::pause();
+                }
+            }
+        }
+
+        #[test_case("attempt")]
+        #[test_case("retry")]
+        #[test_case("send")]
+        #[test_case("send-retry")]
+        #[tokio::test(start_paused = true)]
+        async fn expired_during_tracing_does_not_dispatch(kind: &str) {
+            let server = Server::run();
+            server.expect(
+                Expectation::matching(method_path("GET", "/test"))
+                    .times(0)
+                    .respond_with(status_code(200).body("{}")),
+            );
+            let client = create_client(true, server.url_str("/")).await;
+            let guard = TestLayer::initialize_with_filter(SlowSubscriber::on_span(0));
+            let limit = Duration::from_millis(10);
+            let recorder = RequestRecorder::new(*TEST_INSTRUMENTATION_INFO);
+            let mut options = RequestOptions::default();
+            let result = recorder
+                .clone()
+                .scope(async {
+                    if kind == "send" || kind == "send-retry" {
+                        let attempt = if kind == "send-retry" { 1 } else { 0 };
+                        client
+                            .http_builder(Method::GET, "/test")
+                            .send(options, AttemptInfo::new(attempt).set_remaining_time(limit))
+                            .await
+                            .map(|_| ())
+                    } else {
+                        if kind == "attempt" {
+                            options.set_attempt_timeout(limit);
+                        } else {
+                            options.set_retry_policy(Aip194Strict.with_time_limit(limit));
+                        }
+                        let request = client.builder(Method::GET, "/test".into());
+                        client
+                            .execute::<NoBody, TestResponse>(request, None, options)
+                            .await
+                            .map(|_| ())
+                    }
+                })
+                .await;
+            let err = result.unwrap_err();
+            assert_eq!(recorder.client_snapshot().transport_duration(), None);
+            assert!(err.is_timeout(), "{err:?}");
+            let attrs = http_request_attributes(&guard);
+            assert_eq!(attrs.get("error.type"), Some(&"CLIENT_TIMEOUT".into()));
+            assert!(
+                !attrs.contains_key("http.request.resend_count"),
+                "{attrs:?}"
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn retry_expired_during_tracing_clears_prior_response_and_omits_resend()
+        -> anyhow::Result<()> {
+            let fix = Fixture::new([0, 0], StatusCode::SERVICE_UNAVAILABLE, 0).await?;
+            let guard = TestLayer::initialize_with_filter(SlowSubscriber::on_span(1));
+            let mut options = RequestOptions::default();
+            options.set_attempt_timeout(Duration::from_millis(10));
+            options.set_retry_policy(Aip194Strict.with_attempt_limit(3));
+            let err = fix.execute(options).await.unwrap_err();
+            assert!(err.is_timeout(), "{err:?}");
+            assert_eq!(fix.calls.load(Ordering::SeqCst), 2);
+            assert_eq!(fix.hits.load(Ordering::SeqCst), 1);
+
+            let spans = TestLayer::capture(&guard);
+            let [client, first, second] = spans.as_slice() else {
+                panic!("{spans:?}")
+            };
+            assert_eq!(first.name, "http_request");
+            assert_eq!(
+                first.attributes.get("http.response.status_code"),
+                Some(&503_i64.into())
+            );
+            assert_eq!(second.name, "http_request");
+            assert_eq!(
+                second.attributes.get("error.type"),
+                Some(&"CLIENT_TIMEOUT".into())
+            );
+            assert_eq!(
+                second.attributes.get("otel.status_code"),
+                Some(&"ERROR".into())
+            );
+            assert!(
+                !second.attributes.contains_key("http.request.resend_count"),
+                "{second:?}"
+            );
+            assert_eq!(client.name, "client_request");
+            assert_eq!(
+                client.attributes.get("error.type"),
+                Some(&"CLIENT_TIMEOUT".into())
+            );
+            for key in [
+                "http.response.status_code",
+                "network.peer.address",
+                "network.peer.port",
+                "http.request.resend_count",
+            ] {
+                assert!(!client.attributes.contains_key(key), "{key}: {client:?}");
+            }
+            Ok(())
+        }
+    }
 }

@@ -127,7 +127,7 @@ reqwest                            = { workspace = true, optional = true, featur
 serde                              = { workspace = true, optional = true }
 serde_json                         = { workspace = true, optional = true }
 thiserror                          = { workspace = true, optional = true }
-tokio                              = { workspace = true, optional = true, features = ["macros", "rt-multi-thread"] }
+tokio                              = { workspace = true, optional = true, features = ["macros", "rt-multi-thread", "time"] }
 tokio-stream                       = { workspace = true, optional = true }
 tonic                              = { workspace = true, optional = true }
 tonic-prost                        = { workspace = true, optional = true }
