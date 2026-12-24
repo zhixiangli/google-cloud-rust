@@ -264,9 +264,12 @@ impl<T: RetryPolicy> RetryPolicyExt for T {}
 /// This policy must be decorated to limit the number of retry attempts or the
 /// duration of the retry loop.
 ///
-/// The policy interprets AIP-194 **strictly**, the retry decision for
-/// server-side errors are based only on the status code, and the only retryable
-/// status code is "UNAVAILABLE".
+/// The policy interprets AIP-194 **strictly**: for ordinary errors on
+/// idempotent requests, it retries I/O errors, the "UNAVAILABLE" RPC status
+/// code, and HTTP 502/503 responses without a more specific RPC status.
+/// Pre-RPC transient errors and verified protocol routing instructions
+/// ([`RetryState::is_verified_route`]) are also retried regardless of
+/// idempotency.
 ///
 /// # Example
 /// ```
@@ -287,7 +290,7 @@ pub struct Aip194Strict;
 
 impl RetryPolicy for Aip194Strict {
     fn on_error(&self, state: &RetryState, error: Error) -> RetryResult {
-        if error.is_transient_and_before_rpc() {
+        if state.is_verified_route() || error.is_transient_and_before_rpc() {
             return RetryResult::Continue(error);
         }
         if !state.idempotent {
@@ -1337,6 +1340,159 @@ pub(crate) mod tests {
 
         let rf = policy.on_error(&non_idempotent_state(now), transient_error());
         assert!(rf.is_exhausted());
+    }
+
+    fn aborted() -> Error {
+        use crate::error::rpc::{Code, Status};
+        Error::service(
+            Status::default()
+                .set_code(Code::Aborted)
+                .set_message("ABORTED"),
+        )
+    }
+
+    fn verified_route_state(idempotent: bool, now: Instant) -> RetryState {
+        use crate::retry_state::RetryErrorClass;
+        RetryState::new(idempotent)
+            .set_start(now)
+            .set_error_class(RetryErrorClass::VerifiedRoute)
+    }
+
+    #[test_case::test_case(true)]
+    #[test_case::test_case(false)]
+    fn aip194_strict_aborted_ordinary_vs_verified_route(idempotent: bool) {
+        let p = Aip194Strict;
+        let now = Instant::now();
+
+        let ordinary = RetryState::new(idempotent).set_start(now);
+        assert!(
+            p.on_error(&ordinary, aborted()).is_permanent(),
+            "ordinary ABORTED must remain permanent for idempotent={idempotent}"
+        );
+
+        let verified = verified_route_state(idempotent, now);
+        assert!(
+            p.on_error(&verified, aborted()).is_continue(),
+            "verified route ABORTED must continue for idempotent={idempotent}"
+        );
+    }
+
+    #[test_case::test_case(true)]
+    #[test_case::test_case(false)]
+    fn always_retry_and_never_retry_verified_route(idempotent: bool) {
+        let now = Instant::now();
+        let verified = verified_route_state(idempotent, now);
+
+        assert!(AlwaysRetry.on_error(&verified, aborted()).is_continue());
+        assert!(NeverRetry.on_error(&verified, aborted()).is_exhausted());
+    }
+
+    #[test_case::test_case(true)]
+    #[test_case::test_case(false)]
+    fn limited_attempt_count_one_vetoes_verified_route(idempotent: bool) {
+        let policy = Aip194Strict.with_attempt_limit(1);
+        let state = verified_route_state(idempotent, Instant::now()).set_attempt_count(1_u32);
+        assert!(policy.on_error(&state, aborted()).is_exhausted());
+    }
+
+    #[test_case::test_case(true)]
+    #[test_case::test_case(false)]
+    fn decorator_orderings_honor_attempt_and_time_limits_on_verified_route(idempotent: bool) {
+        let now = Instant::now();
+        let attempt_then_time = Aip194Strict
+            .with_attempt_limit(2)
+            .with_time_limit(Duration::from_secs(5));
+        let time_then_attempt = Aip194Strict
+            .with_time_limit(Duration::from_secs(5))
+            .with_attempt_limit(2);
+
+        let policies: [Arc<dyn RetryPolicy>; 2] =
+            [Arc::new(attempt_then_time), Arc::new(time_then_attempt)];
+
+        for (idx, policy) in policies.iter().enumerate() {
+            // Under both limits -> Continue.
+            let within = verified_route_state(idempotent, now - Duration::from_secs(1))
+                .set_attempt_count(1_u32);
+            assert!(
+                policy.on_error(&within, aborted()).is_continue(),
+                "policy[{idx}] should continue within limits (idempotent={idempotent})"
+            );
+
+            // Attempt limit reached -> Exhausted.
+            let at_attempt_limit = verified_route_state(idempotent, now - Duration::from_secs(1))
+                .set_attempt_count(2_u32);
+            assert!(
+                policy.on_error(&at_attempt_limit, aborted()).is_exhausted(),
+                "policy[{idx}] should exhaust at attempt limit (idempotent={idempotent})"
+            );
+
+            // Time limit reached -> Exhausted.
+            let at_time_limit = verified_route_state(idempotent, now - Duration::from_secs(6))
+                .set_attempt_count(1_u32);
+            assert!(
+                policy.on_error(&at_time_limit, aborted()).is_exhausted(),
+                "policy[{idx}] should exhaust at time limit (idempotent={idempotent})"
+            );
+
+            // Ordinary ABORTED remains Permanent regardless of decorator order.
+            let ordinary = RetryState::new(idempotent)
+                .set_start(now - Duration::from_secs(1))
+                .set_attempt_count(1_u32);
+            assert!(
+                policy.on_error(&ordinary, aborted()).is_permanent(),
+                "policy[{idx}] must keep ordinary ABORTED permanent (idempotent={idempotent})"
+            );
+        }
+    }
+
+    #[test_case::test_case(true)]
+    #[test_case::test_case(false)]
+    fn too_many_requests_and_client_timeout_preserve_verified_route(idempotent: bool) {
+        let now = Instant::now();
+        let verified = verified_route_state(idempotent, now).set_attempt_count(1_u32);
+        let ordinary = RetryState::new(idempotent)
+            .set_start(now)
+            .set_attempt_count(1_u32);
+
+        let tmr_aip = Aip194Strict.continue_on_too_many_requests();
+        assert!(tmr_aip.on_error(&verified, aborted()).is_continue());
+        assert!(tmr_aip.on_error(&ordinary, aborted()).is_permanent());
+
+        let tmr_never = NeverRetry.continue_on_too_many_requests();
+        assert!(tmr_never.on_error(&verified, aborted()).is_exhausted());
+
+        let ct_aip = Aip194Strict.continue_on_client_timeout();
+        assert!(ct_aip.on_error(&verified, aborted()).is_continue());
+        assert!(ct_aip.on_error(&ordinary, aborted()).is_permanent());
+
+        let ct_never = NeverRetry.continue_on_client_timeout();
+        assert!(ct_never.on_error(&verified, aborted()).is_exhausted());
+
+        let mut mock_tmr = MockPolicy::new();
+        mock_tmr
+            .expect_on_error()
+            .once()
+            .withf(|s, _| s.is_verified_route())
+            .returning(|_, e| RetryResult::Continue(e));
+        assert!(
+            mock_tmr
+                .continue_on_too_many_requests()
+                .on_error(&verified, aborted())
+                .is_continue()
+        );
+
+        let mut mock_ct = MockPolicy::new();
+        mock_ct
+            .expect_on_error()
+            .once()
+            .withf(|s, _| s.is_verified_route())
+            .returning(|_, e| RetryResult::Continue(e));
+        assert!(
+            mock_ct
+                .continue_on_client_timeout()
+                .on_error(&verified, aborted())
+                .is_continue()
+        );
     }
 
     fn transient_error() -> Error {
