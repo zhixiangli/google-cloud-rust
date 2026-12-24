@@ -675,6 +675,55 @@ impl Error {
             _ => false,
         }
     }
+
+    fn peel_exhausted_wrapper(&self) -> Option<&Error> {
+        if !matches!(self.kind, ErrorKind::Exhausted) {
+            return None;
+        }
+        let source = self.source.as_deref()?;
+        if let Some(inner) = source.downcast_ref::<Error>() {
+            return Some(inner);
+        }
+        if let Some(inner) = source.downcast_ref::<crate::retry_policy::LimitedElapsedTimeError>() {
+            return Some(inner.error());
+        }
+        None
+    }
+
+    /// Not part of the public API, subject to change without notice.
+    ///
+    /// Returns the underlying [Error] wrapped by one or more exhaustion
+    /// wrappers, if any.
+    ///
+    /// Recognizes only these two exhaustion wrapper shapes:
+    /// - `Error::exhausted(inner)` where `inner` is an [Error] (whether created
+    ///   by the retry scheduler, another client crate, or a custom retry
+    ///   policy), and
+    /// - `Error::exhausted(wrapper)` where `wrapper` is a
+    ///   [LimitedElapsedTimeError][crate::retry_policy::LimitedElapsedTimeError]
+    ///   (created by
+    ///   [LimitedElapsedTime::on_throttle][crate::retry_policy::LimitedElapsedTime]).
+    ///
+    /// Nested matching wrappers are peeled iteratively until a non-wrapper
+    /// [Error] is reached. This method never traverses arbitrary
+    /// [std::error::Error::source] chains: it returns `None` for non-exhausted
+    /// errors (even if their source is an [Error] or
+    /// [LimitedElapsedTimeError][crate::retry_policy::LimitedElapsedTimeError]),
+    /// string payloads such as `Error::exhausted("custom")`, user-owned wrapper
+    /// structs such as `Error::exhausted(CustomWrapper(inner))`, and
+    /// [polling_error_policy::Exhausted][crate::polling_error_policy::Exhausted].
+    ///
+    /// Callers must not pass the returned `&Error` back into an outer retry
+    /// policy's retryability check without considering that an inner retry loop
+    /// has already exhausted its budget.
+    #[cfg_attr(not(feature = "_internal-semver"), doc(hidden))]
+    pub fn exhausted_cause(&self) -> Option<&Error> {
+        let mut current = self.peel_exhausted_wrapper()?;
+        while let Some(next) = current.peel_exhausted_wrapper() {
+            current = next;
+        }
+        Some(current)
+    }
 }
 
 impl std::fmt::Display for Error {
@@ -1110,5 +1159,245 @@ mod tests {
         assert_eq!(error.http_headers(), Some(&headers));
         assert!(error.http_payload().is_none(), "{error:?}");
         assert!(!error.is_transient_and_before_rpc(), "{error:?}");
+    }
+
+    #[derive(Debug)]
+    struct CustomWrapper(Error);
+
+    impl std::fmt::Display for CustomWrapper {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "custom wrapper: {}", self.0)
+        }
+    }
+
+    impl StdError for CustomWrapper {
+        fn source(&self) -> Option<&(dyn StdError + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    #[test]
+    fn exhausted_cause_direct_errors() {
+        let direct_errors = [
+            Error::service(Status::default().set_code(Code::Unavailable)),
+            Error::http(503, HeaderMap::new(), bytes::Bytes::from_static(b"busy")),
+            Error::io("broken pipe"),
+            Error::timeout("deadline"),
+            Error::connect("dns"),
+            Error::authentication(CredentialsError::from_msg(true, "transient")),
+            Error::authentication(CredentialsError::from_msg(false, "permanent")),
+            Error::binding("missing"),
+            Error::ser("ser"),
+            Error::deser("deser"),
+            Error::transport(HeaderMap::new(), "transport"),
+            // Non-exhausted errors that happen to wrap a `gax::Error` or
+            // `LimitedElapsedTimeError` directly as source.
+            Error::io(Error::authentication(CredentialsError::from_msg(
+                true,
+                "inner-auth",
+            ))),
+            Error::timeout(Error::authentication(CredentialsError::from_msg(
+                true,
+                "inner-auth",
+            ))),
+            Error::io(crate::retry_policy::LimitedElapsedTimeError::new(
+                std::time::Duration::from_secs(5),
+                Error::authentication(CredentialsError::from_msg(true, "inner-auth")),
+            )),
+            Error::timeout(crate::retry_policy::LimitedElapsedTimeError::new(
+                std::time::Duration::from_secs(5),
+                Error::authentication(CredentialsError::from_msg(true, "inner-auth")),
+            )),
+            Error::service_full(
+                Status::default().set_code(Code::Internal),
+                Some(500),
+                None,
+                Some(Box::new(Error::authentication(CredentialsError::from_msg(
+                    true,
+                    "inner-auth",
+                )))),
+            ),
+        ];
+        for err in &direct_errors {
+            assert!(err.exhausted_cause().is_none(), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn exhausted_cause_gax_wrappers() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-test", http::HeaderValue::from_static("v1"));
+        let inner_http = Error::http(503, headers.clone(), bytes::Bytes::from_static(b"busy"));
+        let sched_err = Error::exhausted(inner_http);
+        assert!(sched_err.is_exhausted(), "{sched_err:?}");
+        assert!(sched_err.status().is_none(), "{sched_err:?}");
+        assert!(sched_err.http_status_code().is_none(), "{sched_err:?}");
+        assert!(sched_err.http_headers().is_none(), "{sched_err:?}");
+        assert!(sched_err.http_payload().is_none(), "{sched_err:?}");
+        let cause = sched_err
+            .exhausted_cause()
+            .expect("scheduler wrapper should expose inner error");
+        assert_eq!(cause.http_status_code(), Some(503), "{cause:?}");
+        assert_eq!(cause.http_headers(), Some(&headers), "{cause:?}");
+
+        let inner_auth = Error::authentication(CredentialsError::from_msg(true, "transient"));
+        let let_err = crate::retry_policy::LimitedElapsedTimeError::new(
+            std::time::Duration::from_secs(5),
+            inner_auth,
+        );
+        let throttle_err = Error::exhausted(let_err);
+        assert!(throttle_err.is_exhausted(), "{throttle_err:?}");
+        assert!(
+            throttle_err
+                .source()
+                .and_then(|s| s.downcast_ref::<crate::retry_policy::LimitedElapsedTimeError>())
+                .is_some(),
+            "{throttle_err:?}"
+        );
+        let cause = throttle_err
+            .exhausted_cause()
+            .expect("LimitedElapsedTimeError wrapper should expose inner error");
+        assert!(cause.is_authentication(), "{cause:?}");
+        assert!(cause.is_transient_and_before_rpc(), "{cause:?}");
+    }
+
+    #[test]
+    fn exhausted_cause_nested_gax_wrappers() {
+        let make_auth = || Error::authentication(CredentialsError::from_msg(true, "transient"));
+
+        // Scheduler wrapping scheduler.
+        let nested_sched = Error::exhausted(Error::exhausted(make_auth()));
+        let cause = nested_sched
+            .exhausted_cause()
+            .expect("nested scheduler wrappers should peel");
+        assert!(cause.is_authentication(), "{cause:?}");
+        assert!(cause.is_transient_and_before_rpc(), "{cause:?}");
+
+        // Scheduler wrapping LimitedElapsedTimeError.
+        let nested_sched_let = Error::exhausted(Error::exhausted(
+            crate::retry_policy::LimitedElapsedTimeError::new(
+                std::time::Duration::from_secs(5),
+                make_auth(),
+            ),
+        ));
+        let cause = nested_sched_let
+            .exhausted_cause()
+            .expect("scheduler wrapping LimitedElapsedTimeError should peel");
+        assert!(cause.is_authentication(), "{cause:?}");
+        assert!(cause.is_transient_and_before_rpc(), "{cause:?}");
+
+        // LimitedElapsedTimeError wrapping LimitedElapsedTimeError.
+        let nested_let_let = Error::exhausted(crate::retry_policy::LimitedElapsedTimeError::new(
+            std::time::Duration::from_secs(10),
+            Error::exhausted(crate::retry_policy::LimitedElapsedTimeError::new(
+                std::time::Duration::from_secs(5),
+                make_auth(),
+            )),
+        ));
+        let cause = nested_let_let
+            .exhausted_cause()
+            .expect("nested LimitedElapsedTimeError wrappers should peel");
+        assert!(cause.is_authentication(), "{cause:?}");
+        assert!(cause.is_transient_and_before_rpc(), "{cause:?}");
+
+        // 3-layer nested wrappers (verifies iterative `while let` peeling, not a 2-step peel).
+        let three_layer_mixed =
+            Error::exhausted(crate::retry_policy::LimitedElapsedTimeError::new(
+                std::time::Duration::from_secs(15),
+                Error::exhausted(Error::exhausted(make_auth())),
+            ));
+        let cause = three_layer_mixed
+            .exhausted_cause()
+            .expect("3-layer mixed wrappers should peel");
+        assert!(cause.is_authentication(), "{cause:?}");
+        assert!(cause.is_transient_and_before_rpc(), "{cause:?}");
+
+        let three_layer_sched = Error::exhausted(Error::exhausted(Error::exhausted(make_auth())));
+        let cause = three_layer_sched
+            .exhausted_cause()
+            .expect("3-layer scheduler wrappers should peel");
+        assert!(cause.is_authentication(), "{cause:?}");
+        assert!(cause.is_transient_and_before_rpc(), "{cause:?}");
+    }
+
+    #[test]
+    fn exhausted_cause_ignores_non_gax_wrappers() {
+        let custom_str = Error::exhausted("custom string");
+        assert!(custom_str.is_exhausted(), "{custom_str:?}");
+        assert!(custom_str.exhausted_cause().is_none(), "{custom_str:?}");
+
+        let inner_auth = Error::authentication(CredentialsError::from_msg(true, "transient"));
+        let custom_wrapped = Error::exhausted(CustomWrapper(inner_auth));
+        assert!(custom_wrapped.is_exhausted(), "{custom_wrapped:?}");
+        // Sanity check: the std::error::Error::source() chain does contain the inner Error.
+        assert!(
+            custom_wrapped
+                .source()
+                .and_then(|s| s.source())
+                .and_then(|s| s.downcast_ref::<Error>())
+                .is_some(),
+            "{custom_wrapped:?}"
+        );
+        // Must NOT traverse arbitrary user-owned wrapper structs.
+        assert!(
+            custom_wrapped.exhausted_cause().is_none(),
+            "{custom_wrapped:?}"
+        );
+
+        // Exhaustion wrapper around a user-owned wrapper stops at the user wrapper.
+        let inner_auth = Error::authentication(CredentialsError::from_msg(true, "transient"));
+        let sched_around_custom = Error::exhausted(Error::exhausted(CustomWrapper(inner_auth)));
+        let cause = sched_around_custom
+            .exhausted_cause()
+            .expect("outer wrapper should peel to inner custom exhausted error");
+        assert!(cause.is_exhausted(), "{cause:?}");
+        assert!(
+            cause
+                .source()
+                .and_then(|s| s.downcast_ref::<CustomWrapper>())
+                .is_some(),
+            "{cause:?}"
+        );
+        assert!(!cause.is_authentication(), "{cause:?}");
+
+        // LimitedElapsedTimeError wrapper around a user-owned wrapper stops at the user wrapper.
+        let inner_auth = Error::authentication(CredentialsError::from_msg(true, "transient"));
+        let let_around_custom =
+            Error::exhausted(crate::retry_policy::LimitedElapsedTimeError::new(
+                std::time::Duration::from_secs(5),
+                Error::exhausted(CustomWrapper(inner_auth)),
+            ));
+        let cause = let_around_custom
+            .exhausted_cause()
+            .expect("outer LimitedElapsedTimeError should peel to inner custom exhausted error");
+        assert!(cause.is_exhausted(), "{cause:?}");
+        assert!(
+            cause
+                .source()
+                .and_then(|s| s.downcast_ref::<CustomWrapper>())
+                .is_some(),
+            "{cause:?}"
+        );
+        assert!(!cause.is_authentication(), "{cause:?}");
+
+        // Exhaustion wrapper around a non-exhausted error that itself wraps an
+        // exhausted error stops at the non-exhausted layer.
+        let inner_auth = Error::authentication(CredentialsError::from_msg(true, "transient"));
+        let sandwich = Error::exhausted(Error::io(Error::exhausted(inner_auth)));
+        let cause = sandwich
+            .exhausted_cause()
+            .expect("outer wrapper should peel to non-exhausted Error::io");
+        assert!(cause.is_io(), "{cause:?}");
+        assert!(!cause.is_exhausted(), "{cause:?}");
+        assert!(!cause.is_authentication(), "{cause:?}");
+
+        // Polling Exhausted error has no inner gax::Error.
+        let polling_err = Error::exhausted(crate::polling_error_policy::Exhausted::new(
+            "op",
+            "attempt count",
+            "3".to_string(),
+            "3".to_string(),
+        ));
+        assert!(polling_err.exhausted_cause().is_none(), "{polling_err:?}");
     }
 }

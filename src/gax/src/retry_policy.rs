@@ -397,6 +397,10 @@ impl LimitedElapsedTimeError {
         }
     }
 
+    pub(crate) fn error(&self) -> &Error {
+        &self.source
+    }
+
     /// Returns the maximum number of attempts in the exhausted policy.
     pub fn maximum_duration(&self) -> Duration {
         self.maximum_duration
@@ -1029,7 +1033,22 @@ pub(crate) mod tests {
             &idempotent_state(now - Duration::from_secs(70)),
             unavailable(),
         );
-        assert!(matches!(rf, ThrottleResult::Exhausted(_)), "{rf:?}");
+        match rf {
+            ThrottleResult::Exhausted(err) => {
+                assert!(err.is_exhausted(), "{err:?}");
+                assert!(
+                    err.source()
+                        .and_then(|s| s.downcast_ref::<LimitedElapsedTimeError>())
+                        .is_some(),
+                    "{err:?}"
+                );
+                let cause = err
+                    .exhausted_cause()
+                    .expect("LimitedElapsedTime::on_throttle should preserve borrowable cause");
+                assert_eq!(cause.status(), unavailable().status(), "{cause:?}");
+            }
+            other => panic!("expected ThrottleResult::Exhausted, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1259,13 +1278,17 @@ pub(crate) mod tests {
 
         let now = Instant::now();
         let policy = LimitedAttemptCount::custom(mock, 3);
-        assert!(matches!(
-            policy.on_throttle(
-                &idempotent_state(now).set_attempt_count(3_u32),
-                unavailable()
-            ),
-            ThrottleResult::Exhausted(_)
-        ));
+        match policy.on_throttle(
+            &idempotent_state(now).set_attempt_count(3_u32),
+            unavailable(),
+        ) {
+            ThrottleResult::Exhausted(err) => {
+                assert!(!err.is_exhausted(), "{err:?}");
+                assert!(err.exhausted_cause().is_none(), "{err:?}");
+                assert_eq!(err.status(), unavailable().status(), "{err:?}");
+            }
+            other => panic!("expected ThrottleResult::Exhausted, got {other:?}"),
+        }
 
         let mut mock_zero = MockPolicy::new();
         mock_zero
